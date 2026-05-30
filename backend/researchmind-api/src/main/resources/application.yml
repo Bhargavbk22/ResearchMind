@@ -27,6 +27,8 @@ researchmind:
       enabled: ${RESEARCHMIND_SEMANTIC_SCHOLAR_ENABLED:true}
       base-url: ${RESEARCHMIND_SEMANTIC_SCHOLAR_BASE_URL:https://api.semanticscholar.org}
       api-key: ${SEMANTIC_SCHOLAR_API_KEY:}
+  ai-service:
+    base-url: ${RESEARCHMIND_AI_SERVICE_BASE_URL:http://ai-service:8000}
   llm:
     provider: ${RESEARCHMIND_LLM_PROVIDER:none}
     model: ${RESEARCHMIND_LLM_MODEL:}

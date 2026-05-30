@@ -28,19 +28,22 @@ import java.util.stream.Collectors;
 @Service
 public class ResearchService {
     private final ExternalResearchClient externalResearchClient;
+    private final AiServiceClient aiServiceClient;
     private final Map<String, Paper> paperCache = new ConcurrentHashMap<>();
-    private volatile List<Paper> lastSearchPapers = List.of();
 
-    public ResearchService(ExternalResearchClient externalResearchClient) {
+    public ResearchService(ExternalResearchClient externalResearchClient, AiServiceClient aiServiceClient) {
         this.externalResearchClient = externalResearchClient;
+        this.aiServiceClient = aiServiceClient;
     }
 
     public SearchResponse search(String query) {
         String normalizedQuery = normalizeQuery(query);
         ResearchAggregationResult aggregation = externalResearchClient.search(normalizedQuery);
         List<Paper> papers = aggregation.papers();
-        papers.forEach(paper -> paperCache.put(paper.id(), paper));
-        lastSearchPapers = papers;
+        papers.forEach(paper -> {
+            paperCache.put(paper.id(), paper);
+            indexPaperIfPossible(paper);
+        });
 
         List<SearchResult> results = papers.stream()
                 .map(paper -> score(paper, normalizedQuery))
@@ -50,8 +53,8 @@ public class ResearchService {
         return new SearchResponse(normalizedQuery, results, relatedConcepts(papers), aggregation.sources());
     }
 
-    public GraphResponse graph() {
-        List<Paper> papers = lastSearchPapers;
+    public GraphResponse graph(String topic) {
+        List<Paper> papers = search(topic).results().stream().map(SearchResult::paper).toList();
         List<GraphNode> nodes = new ArrayList<>();
         List<GraphEdge> edges = new ArrayList<>();
         Map<String, GraphNode> uniqueNodes = new LinkedHashMap<>();
@@ -85,19 +88,21 @@ public class ResearchService {
 
     public DashboardResponse dashboard(String topic) {
         List<Paper> papers = search(topic).results().stream().map(SearchResult::paper).toList();
+        AiServiceClient.AiAnalysis analysis = aiServiceClient.analyzePapers(normalizeQuery(topic), papers);
         return new DashboardResponse(
-                researchSignals(topic, papers),
-                gaps(topic, papers),
-                contradictions(papers),
+                researchSignals(topic, papers, analysis),
+                gaps(topic, papers, analysis),
+                contradictions(papers, analysis),
                 trends(papers),
-                claimConfidence(topic, papers),
+                claimConfidence(topic, papers, analysis),
                 roadmap(topic, papers),
                 domainMaturity(papers)
         );
     }
 
     public Roadmap roadmap(String topic) {
-        return roadmap(topic, lastSearchPapers);
+        List<Paper> papers = search(topic).results().stream().map(SearchResult::paper).toList();
+        return roadmap(topic, papers);
     }
 
     private SearchResult score(Paper paper, String query) {
@@ -136,14 +141,19 @@ public class ResearchService {
     }
 
     private List<ResearchSignal> researchSignals(String topic, List<Paper> papers) {
+        AiServiceClient.AiAnalysis analysis = aiServiceClient.analyzePapers(normalizeQuery(topic), papers);
+        return researchSignals(topic, papers, analysis);
+    }
+
+    private List<ResearchSignal> researchSignals(String topic, List<Paper> papers, AiServiceClient.AiAnalysis analysis) {
         List<ResearchSignal> signals = new ArrayList<>();
-        signals.add(limitationSignal(topic, papers));
-        signals.add(researchGapSignal(topic, papers));
-        signals.add(contradictionSignal(papers));
-        signals.add(confidenceSignal(topic, papers));
+        signals.add(limitationSignal(topic, papers, analysis));
+        signals.add(researchGapSignal(topic, papers, analysis));
+        signals.add(contradictionSignal(papers, analysis));
+        signals.add(confidenceSignal(topic, papers, analysis));
         signals.add(citationSignal(topic, papers));
         signals.add(trendSignal(topic, papers));
-        signals.add(evolutionSignal(topic, papers));
+        signals.add(evolutionSignal(topic, papers, analysis));
         signals.add(crossDomainSignal(topic, papers));
         signals.add(authorInfluenceSignal(topic, papers));
         signals.add(institutionSignal(topic, papers));
@@ -151,38 +161,41 @@ public class ResearchService {
     }
 
     private ResearchSignal limitationSignal(String topic, List<Paper> papers) {
-        Map.Entry<String, Long> top = limitationClusters(papers).entrySet().stream()
-                .max(Map.Entry.comparingByValue())
-                .orElse(null);
-        if (top == null) {
+        AiServiceClient.AiAnalysis analysis = aiServiceClient.analyzePapers(normalizeQuery(topic), papers);
+        return limitationSignal(topic, papers, analysis);
+    }
+
+    private ResearchSignal limitationSignal(String topic, List<Paper> papers, AiServiceClient.AiAnalysis analysis) {
+        String limitation = analysis.limitations().isEmpty() ? null : analysis.limitations().get(0);
+        if (limitation == null || limitation.isBlank()) {
             return fallbackSignal(
                     "limitations",
                     "Limitation Signal",
                     "The retrieved papers do not expose enough limitation text to build a strong limitation signal.",
                     papers,
                     0.35,
-                    "Limitation signals are derived from limitation, challenge, future-work, and risk language in abstracts."
+                    "Limitation signals are derived from the ai-service analysis output."
             );
         }
-        List<String> evidencePaperIds = papers.stream()
-                .filter(paper -> limitationMatches(top.getKey(), paper.abstractText()))
-                .limit(6)
-                .map(Paper::id)
-                .toList();
-        double confidence = Math.min(0.94, 0.45 + top.getValue() / Math.max(1.0, papers.size()));
+        double confidence = Math.min(0.94, Math.max(0.3, analysis.confidenceScore()));
         return new ResearchSignal(
-                "limitation-" + slug(top.getKey()),
+                "limitation-" + slug(limitation),
                 "Limitation Signal",
-                top.getKey(),
-                top.getKey() + " is mentioned in " + top.getValue() + " retrieved papers.",
+                trim(limitation, 96),
+                "The ai-service flagged this as a recurring limitation theme across the retrieved papers.",
                 confidence,
-                evidencePaperIds,
-                "Grouped from repeated limitation, challenge, future-work, and risk language across the retrieved papers."
+                papers.stream().limit(6).map(Paper::id).toList(),
+                "Generated from the Claude-backed paper analysis service."
         );
     }
 
     private ResearchSignal researchGapSignal(String topic, List<Paper> papers) {
-        List<Insight> gapInsights = gaps(topic, papers);
+        AiServiceClient.AiAnalysis analysis = aiServiceClient.analyzePapers(normalizeQuery(topic), papers);
+        return researchGapSignal(topic, papers, analysis);
+    }
+
+    private ResearchSignal researchGapSignal(String topic, List<Paper> papers, AiServiceClient.AiAnalysis analysis) {
+        List<Insight> gapInsights = gaps(topic, papers, analysis);
         Insight best = gapInsights.isEmpty() ? null : gapInsights.get(0);
         if (best == null) {
             return fallbackSignal(
@@ -191,7 +204,7 @@ public class ResearchService {
                     "The retrieved papers do not expose enough open-challenge language to form a clear research gap signal.",
                     papers,
                     0.32,
-                    "Research gap signals are inferred from recurring limitations and future-work language."
+                    "Research gap signals are inferred from the ai-service analysis output."
             );
         }
         return new ResearchSignal(
@@ -206,45 +219,51 @@ public class ResearchService {
     }
 
     private ResearchSignal contradictionSignal(List<Paper> papers) {
-        List<Paper> positive = papers.stream().filter(paper -> containsAny(paper.abstractText(), "improve", "increase", "effective", "outperform")).toList();
-        List<Paper> cautious = papers.stream().filter(paper -> containsAny(paper.abstractText(), "however", "limit", "risk", "decrease", "challenge")).toList();
-        if (positive.isEmpty() || cautious.isEmpty()) {
+        AiServiceClient.AiAnalysis analysis = aiServiceClient.analyzePapers("research contradictions", papers);
+        return contradictionSignal(papers, analysis);
+    }
+
+    private ResearchSignal contradictionSignal(List<Paper> papers, AiServiceClient.AiAnalysis analysis) {
+        List<List<String>> contradictions = analysis.contradictions();
+        if (contradictions.isEmpty()) {
             return fallbackSignal(
                     "contradiction",
                     "Contradiction Signal",
                     "No strong contradiction candidate was detected from the retrieved metadata.",
                     papers,
                     0.25,
-                    "Contradictions are flagged when positive and cautionary findings both appear in the retrieved abstracts."
+                    "Contradictions are flagged by the ai-service analysis layer."
             );
         }
+        List<String> firstPair = contradictions.get(0);
+        String left = firstPair.isEmpty() ? "Conflicting finding A" : firstPair.get(0);
+        String right = firstPair.size() < 2 ? "Conflicting finding B" : firstPair.get(1);
         return new ResearchSignal(
-                "contradiction-" + positive.get(0).id(),
+                "contradiction-" + slug(left + "-" + right),
                 "Contradiction Signal",
                 "Conflicting evidence detected",
-                "" + positive.size() + " papers lean positive while " + cautious.size() + " papers emphasize limitations or risks.",
-                0.64,
-                List.of(positive.get(0).id(), cautious.get(0).id()),
-                "This is a candidate contradiction. A full contradiction engine should compare claims, datasets, methods, and evaluation settings."
+                left + " vs " + right,
+                Math.max(0.35, analysis.confidenceScore()),
+                papers.stream().limit(2).map(Paper::id).toList(),
+                "This contradiction summary was extracted from the ai-service analysis response."
         );
     }
 
     private ResearchSignal confidenceSignal(String topic, List<Paper> papers) {
-        int supporting = (int) papers.stream().filter(paper -> containsAny(paper.abstractText(), "improve", "increase", "effective", "support", "show")).count();
-        int contradicting = (int) papers.stream().filter(paper -> containsAny(paper.abstractText(), "limit", "risk", "challenge", "however", "decrease")).count();
-        double score = Math.max(0.15, Math.min(0.92, 0.5 + (supporting - contradicting) / (double) Math.max(4, papers.size() * 2)));
+        AiServiceClient.AiAnalysis analysis = aiServiceClient.analyzePapers(normalizeQuery(topic), papers);
+        return confidenceSignal(topic, papers, analysis);
+    }
+
+    private ResearchSignal confidenceSignal(String topic, List<Paper> papers, AiServiceClient.AiAnalysis analysis) {
+        double score = Math.max(0.15, Math.min(0.95, analysis.confidenceScore()));
         return new ResearchSignal(
                 "confidence-" + slug(topic),
                 "Confidence Signal",
                 "Evidence strength for " + normalizeQuery(topic),
-                "Supporting papers = " + supporting + ", contradicting papers = " + contradicting + ".",
+                "Confidence is estimated by the ai-service analysis layer.",
                 score,
-                papers.stream()
-                        .filter(paper -> containsAny(paper.abstractText(), "improve", "increase", "effective", "support", "show", "limit", "risk", "challenge", "however", "decrease"))
-                        .limit(6)
-                        .map(Paper::id)
-                        .toList(),
-                "Calculated from support and caution signals in retrieved abstracts, weighted by the available paper count."
+                papers.stream().limit(6).map(Paper::id).toList(),
+                "Calculated from the Claude-backed paper analysis response."
         );
     }
 
@@ -292,16 +311,12 @@ public class ResearchService {
     }
 
     private ResearchSignal evolutionSignal(String topic, List<Paper> papers) {
-        List<String> stages = List.of("Traditional ML", "Machine Learning", "Deep Learning", "Transformers", "LLMs");
-        List<String> observedStages = new ArrayList<>();
-        List<String> evidencePaperIds = new ArrayList<>();
-        for (String stage : stages) {
-            List<Paper> matches = papers.stream().filter(paper -> containsAny(stageAwareText(paper), stage.toLowerCase(Locale.ROOT), stage.replace("LLMs", "large language models").toLowerCase(Locale.ROOT))).toList();
-            if (!matches.isEmpty()) {
-                observedStages.add(stage);
-                evidencePaperIds.add(matches.get(0).id());
-            }
-        }
+        AiServiceClient.AiAnalysis analysis = aiServiceClient.analyzePapers(normalizeQuery(topic), papers);
+        return evolutionSignal(topic, papers, analysis);
+    }
+
+    private ResearchSignal evolutionSignal(String topic, List<Paper> papers, AiServiceClient.AiAnalysis analysis) {
+        List<String> observedStages = analysis.evolution();
         if (observedStages.isEmpty()) {
             return fallbackSignal(
                     "evolution",
@@ -309,18 +324,18 @@ public class ResearchService {
                     "No clear concept-evolution sequence was detected from the retrieved metadata.",
                     papers,
                     0.28,
-                    "Evolution signals are derived from observed methodological stage markers in titles, abstracts, and method metadata."
+                    "Evolution signals are derived from the ai-service analysis output."
             );
         }
-        double confidence = Math.min(0.9, 0.3 + observedStages.size() / 6.0);
+        double confidence = Math.min(0.9, Math.max(0.3, analysis.confidenceScore()));
         return new ResearchSignal(
                 "evolution-" + slug(topic),
                 "Evolution Signal",
                 String.join(" -> ", observedStages),
                 "The retrieved papers show a progression across " + observedStages.size() + " methodological stages.",
                 confidence,
-                evidencePaperIds.stream().distinct().limit(6).toList(),
-                "Evolution signals track how methods move from older paradigms to newer ones across the retrieved paper set."
+                papers.stream().limit(6).map(Paper::id).toList(),
+                "Evolution signals are produced by the Claude-backed paper analysis response."
         );
     }
 
@@ -502,9 +517,22 @@ public class ResearchService {
         return fetched;
     }
 
+    private void indexPaperIfPossible(Paper paper) {
+        try {
+            aiServiceClient.indexPaper(paper);
+        } catch (RuntimeException ignored) {
+            // Keep search resilient if the AI service is unavailable.
+        }
+    }
+
     private List<Insight> gaps(String topic, List<Paper> papers) {
-        Map<String, Long> limitationCounts = limitationClusters(papers);
-        if (limitationCounts.isEmpty()) {
+        AiServiceClient.AiAnalysis analysis = aiServiceClient.analyzePapers(normalizeQuery(topic), papers);
+        return gaps(topic, papers, analysis);
+    }
+
+    private List<Insight> gaps(String topic, List<Paper> papers, AiServiceClient.AiAnalysis analysis) {
+        List<String> gapTexts = analysis.gaps();
+        if (gapTexts.isEmpty()) {
             return List.of(new Insight(
                     "G-" + slug(topic),
                     "Research Gap",
@@ -512,38 +540,45 @@ public class ResearchService {
                     "The retrieved papers do not expose enough limitation or future-work text to generate a strong gap claim.",
                     0.42,
                     papers.stream().limit(5).map(Paper::id).toList(),
-                    "ResearchMind needs more abstracts, full text, or future-work sections before making a stronger claim."
+                    "ResearchMind needs more structured paper text before making a stronger claim."
             ));
         }
-        return limitationCounts.entrySet().stream()
+        return gapTexts.stream()
                 .limit(3)
-                .map(entry -> new Insight(
-                        "G-" + slug(entry.getKey()),
+                .map(gap -> new Insight(
+                        "G-" + slug(gap),
                         "Research Gap",
-                        entry.getKey() + " appears as a recurring unresolved challenge",
-                        "This theme appears across " + entry.getValue() + " retrieved papers and may indicate an open research opportunity.",
-                        Math.min(0.88, 0.45 + entry.getValue() / Math.max(1.0, papers.size())),
+                        trim(gap, 96),
+                        "The ai-service identified this as an unresolved opportunity from the retrieved papers.",
+                        Math.min(0.88, Math.max(0.35, analysis.confidenceScore())),
                         papers.stream().limit(6).map(Paper::id).toList(),
-                        "Generated from limitation, challenge, and future-work language in external paper metadata."
+                        "Generated from the Claude-backed paper analysis service."
                 ))
                 .toList();
     }
 
     private List<Insight> contradictions(List<Paper> papers) {
-        List<Paper> positive = papers.stream().filter(paper -> containsAny(paper.abstractText(), "improve", "increase", "effective", "outperform")).toList();
-        List<Paper> cautious = papers.stream().filter(paper -> containsAny(paper.abstractText(), "however", "limit", "risk", "decrease", "challenge")).toList();
-        if (positive.isEmpty() || cautious.isEmpty()) {
+        AiServiceClient.AiAnalysis analysis = aiServiceClient.analyzePapers("research contradictions", papers);
+        return contradictions(papers, analysis);
+    }
+
+    private List<Insight> contradictions(List<Paper> papers, AiServiceClient.AiAnalysis analysis) {
+        List<List<String>> contradictions = analysis.contradictions();
+        if (contradictions.isEmpty()) {
             return List.of();
         }
-        return List.of(new Insight(
-                "C-" + positive.get(0).id(),
-                "Contradiction",
-                "Retrieved papers contain both positive and cautionary findings",
-                "Some papers report improvements, while others emphasize limitations, risks, or unresolved challenges.",
-                0.64,
-                List.of(positive.get(0).id(), cautious.get(0).id()),
-                "This is a candidate contradiction. A full contradiction engine should compare extracted claims, datasets, methods, and evaluation settings."
-        ));
+        return contradictions.stream()
+                .limit(3)
+                .map(pair -> new Insight(
+                        "C-" + slug(String.join("-", pair)),
+                        "Contradiction",
+                        pair.isEmpty() ? "Conflicting evidence detected" : trim(pair.get(0), 96),
+                        pair.size() > 1 ? trim(pair.get(1), 120) : "The ai-service flagged a contradiction.",
+                        Math.max(0.35, analysis.confidenceScore()),
+                        papers.stream().limit(2).map(Paper::id).toList(),
+                        "Generated from the Claude-backed paper analysis response."
+                ))
+                .toList();
     }
 
     private List<Insight> trends(List<Paper> papers) {
@@ -565,18 +600,19 @@ public class ResearchService {
         ));
     }
 
-    private List<ClaimConfidence> claimConfidence(String topic, List<Paper> papers) {
-        int supporting = (int) papers.stream().filter(paper -> containsAny(paper.abstractText(), "improve", "increase", "effective", "support", "show")).count();
-        int contradicting = (int) papers.stream().filter(paper -> containsAny(paper.abstractText(), "limit", "risk", "challenge", "however", "decrease")).count();
-        double score = Math.max(0.15, Math.min(0.92, 0.5 + (supporting - contradicting) / (double) Math.max(4, papers.size() * 2)));
+        private List<ClaimConfidence> claimConfidence(String topic, List<Paper> papers) {
+        AiServiceClient.AiClaimConfidence response = aiServiceClient.claimConfidence(
+            "Evidence strength for " + normalizeQuery(topic),
+            papers.stream().limit(10).map(paper -> String.join("\n\n", paper.title(), paper.abstractText())).toList()
+        );
         return List.of(new ClaimConfidence(
-                "Evidence strength for " + normalizeQuery(topic),
-                score,
-                supporting,
-                contradicting,
-                "Calculated from support and caution signals in retrieved abstracts, weighted by available paper count.",
-                papers.stream().filter(paper -> containsAny(paper.abstractText(), "improve", "increase", "effective", "support", "show")).limit(5).map(Paper::id).toList(),
-                papers.stream().filter(paper -> containsAny(paper.abstractText(), "limit", "risk", "challenge", "however", "decrease")).limit(5).map(Paper::id).toList()
+            response.claim(),
+            response.confidence(),
+            response.supportingEvidence().size(),
+            response.contradictingEvidence().size(),
+            response.humanExplanation(),
+            papers.stream().limit(Math.max(1, response.supportingEvidence().size())).map(Paper::id).toList(),
+            papers.stream().skip(Math.max(0, papers.size() - Math.max(1, response.contradictingEvidence().size()))).limit(Math.max(1, response.contradictingEvidence().size())).map(Paper::id).toList()
         ));
     }
 
