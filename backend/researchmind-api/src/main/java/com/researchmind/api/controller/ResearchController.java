@@ -1,0 +1,57 @@
+package com.researchmind.api.controller;
+
+import com.researchmind.api.model.DashboardResponse;
+import com.researchmind.api.model.GraphResponse;
+import com.researchmind.api.model.Paper;
+import com.researchmind.api.model.PaperSummary;
+import com.researchmind.api.model.Roadmap;
+import com.researchmind.api.model.SearchResponse;
+import com.researchmind.api.service.ResearchService;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+@RequestMapping("/api/research")
+public class ResearchController {
+    private final ResearchService researchService;
+
+    public ResearchController(ResearchService researchService) {
+        this.researchService = researchService;
+    }
+
+    @GetMapping("/search")
+    SearchResponse search(
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String query
+    ) {
+        return researchService.search(query == null || query.isBlank() ? q : query);
+    }
+
+    @GetMapping("/papers/{paperId}/summary")
+    PaperSummary paperSummary(@PathVariable String paperId) {
+        return researchService.summarize(paperId);
+    }
+
+    @GetMapping("/papers/{paperId}")
+    Paper paper(@PathVariable String paperId) {
+        return researchService.paper(paperId);
+    }
+
+    @GetMapping("/graph")
+    GraphResponse graph() {
+        return researchService.graph();
+    }
+
+    @GetMapping("/dashboard")
+    DashboardResponse dashboard(@RequestParam(defaultValue = "Smart Contract Security") String topic) {
+        return researchService.dashboard(topic);
+    }
+
+    @GetMapping("/roadmap")
+    Roadmap roadmap(@RequestParam(defaultValue = "Smart Contract Security") String topic) {
+        return researchService.roadmap(topic);
+    }
+}
